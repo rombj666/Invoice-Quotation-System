@@ -3,7 +3,7 @@
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { Card } from "../../../components/common/Card";
-import { CustomizationFlow } from "../../customize/[token]/page";
+import { CustomizationFlow } from "../../customize/[token]/CustomizationFlow";
 import { formatCompactDate, formatMoney, formatTime } from "../../../lib/formatters";
 import { loadPortal, type PortalPayload } from "../../../lib/portal-storage";
 
