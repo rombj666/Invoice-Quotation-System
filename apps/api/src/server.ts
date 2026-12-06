@@ -13,6 +13,7 @@ import { adminPackageRoutes, packageRoutes } from "./routes/packages";
 import { customerRoutes } from "./routes/customers";
 import { notificationRoutes } from "./routes/notifications";
 import { portalRoutes } from "./routes/portal";
+import { botCustomizationRoutes } from "./routes/bot-customization";
 
 const app = express();
 app.use(cors());
@@ -30,6 +31,7 @@ app.use("/api/beverages", beverageRoutes);
 app.use("/api/packages", packageRoutes);
 app.use("/api/invoices", invoiceRoutes);
 app.use("/api/portal", portalRoutes);
+app.use("/api/admin/customization-links", botCustomizationRoutes);
 app.use("/api/files", fileRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/customers", customerRoutes);

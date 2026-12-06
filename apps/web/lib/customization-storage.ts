@@ -4,6 +4,7 @@ import { getCupLogoSizeMm, normalizeDesignGeometry } from "./customization-layou
 import type { CustomizationByDate, CustomizationDesign, CustomizationLogo } from "../types/customization";
 import type { InvoiceDetails, InvoiceUploadFile } from "../types/invoice";
 import { apiBaseUrl } from "./api-client";
+import type { CustomizationOption } from "@hour-coffee/shared";
 
 async function response<T>(request: Promise<Response>): Promise<T> {
   const result = await request;
@@ -14,6 +15,16 @@ async function response<T>(request: Promise<Response>): Promise<T> {
 
 export function loadCustomization(token: string) {
   return response<InvoiceDetails>(fetch(`${apiBaseUrl}/api/invoices/customization/${encodeURIComponent(token)}`));
+}
+
+export type CustomizationFormData = { eventAddress: string; quotation: Pick<InvoiceDetails["quotation"], "serviceDates" | "customizationOptions"> };
+
+export function loadTemporaryCustomization(token: string) {
+  return response<CustomizationFormData & { options: CustomizationOption[] }>(
+    fetch(`${apiBaseUrl}/api/invoices/customization/temporary`, {
+      cache: "no-store", headers: { Authorization: `Bearer ${token}` }
+    })
+  );
 }
 
 function dataUrlBlob(dataUrl: string) {
@@ -28,7 +39,7 @@ export type CustomizationSubmission = {
   cartDesigns: CustomizationByDate; sleeveDesigns: CustomizationByDate; stickerDesigns: CustomizationByDate; foamBoardDesigns?: CustomizationByDate; customMenu?: InvoiceUploadFile; latteArt?: InvoiceUploadFile;
 };
 
-export async function submitCustomization(token: string, data: CustomizationSubmission) {
+export async function submitCustomization(token: string, data: CustomizationSubmission, temporary = false) {
   const form = new FormData();
   const physicalSizes: Record<string, PhysicalSize> = {};
   const designMetadata: Record<string, Record<string, unknown>> = {};
@@ -98,5 +109,7 @@ export async function submitCustomization(token: string, data: CustomizationSubm
   }
   if (data.customMenu) physicalSizes.customMenu = customizationPhysicalSize("customMenu");
   form.append("payload", JSON.stringify({ ...data, cartDesigns: undefined, sleeveDesigns: undefined, stickerDesigns: undefined, foamBoardDesigns: undefined, customMenu: undefined, latteArt: undefined, physicalSizes, designMetadata }));
-  return response<{ ok: true; invoiceNo: string }>(fetch(`${apiBaseUrl}/api/invoices/customization/${encodeURIComponent(token)}`, { method: "POST", body: form }));
+  return response<{ ok: true; invoiceNo: string }>(fetch(`${apiBaseUrl}/api/invoices/customization/${temporary ? "temporary" : encodeURIComponent(token)}`, {
+    method: "POST", body: form, headers: temporary ? { Authorization: `Bearer ${token}` } : undefined
+  }));
 }

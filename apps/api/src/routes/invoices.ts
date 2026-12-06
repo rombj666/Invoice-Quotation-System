@@ -1,5 +1,6 @@
 import { assertQuotationEditable, QuotationReadOnlyError } from "../utils/quotation-edit-lock";
 import { createHash, randomUUID } from "node:crypto";
+import { customizationOptions, type CustomizationOption } from "@hour-coffee/shared";
 import { CustomizationType, Prisma } from "@prisma/client";
 import { Router } from "express";
 import { cloudinaryFolders, deleteCloudinaryImage, deleteCloudinaryPdf, uploadCloudinaryBuffer, type CloudinaryUpload } from "../services/cloudinary.service";
@@ -9,6 +10,8 @@ import { parseMultipartRequest } from "../utils/multipart";
 import { isUniqueConflict } from "../utils/state-machine";
 
 import { finalizeCustomization, FinalSubmissionError, FINAL_SUBMIT_DATE_ERROR } from "../services/finalize-customization";
+import { archiveGoogleEvent, hasGoogleEventArchive } from "../services/google-event-archive";
+import { customizationInvoiceFilter, invoiceCustomizationOptions, isTemporaryCustomizationToken, temporaryCustomizationHash } from "../services/temporary-customization";
 
 export const invoiceRoutes = Router();
 
@@ -35,22 +38,37 @@ async function invoiceForCustomizationToken(token: string) {
   return paid.find((invoice) => (invoice.quotation.metadata as any)?.portalToken === token || (invoice.metadata as any)?.customizationAccess?.tokenHash === tokenHash) ?? null;
 }
 
-function customizationKinds(quotation: any) {
-  const normalize = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ");
-  const features = [...(quotation.packageSnapshot?.perks ?? []).map((item: any) => item.name), ...(quotation.selectedAddons ?? []).map((item: any) => item.name)].map(normalize);
-  const includes = (...names: string[]) => features.some((feature) => names.some((name) => feature.includes(name)));
-  return new Set([
-    ...((quotation.cartStyle && quotation.cartStyle !== "NO_CART") || includes("coffee cart", "branded cart", "display cart") ? ["cart"] : []),
-    ...(quotation.hasCupSleeves || quotation.selectedOptions?.includes("CUP_SLEEVES") || includes("cup sleeve") ? ["sleeve"] : []),
-    ...(quotation.hasCupStickers || includes("cup sticker") ? ["sticker"] : []),
-    ...(quotation.selectedOptions?.includes("FOAM_BOARD_STAND") || includes("foam board stand") ? ["foamBoard"] : []),
-    ...(includes("custom menu") ? ["customMenu"] : []),
-    ...(quotation.selectedOptions?.includes("LATTE_ART") || includes("latte art", "print pen", "special print") ? ["latteArt"] : [])
-  ]);
+const TEMPORARY_LINK_ERROR = "This customization link has expired or is no longer available. Please request a new link from Hour Coffee.";
+
+async function resolveTemporaryLink(authorization: string | undefined, db: Prisma.TransactionClient = prisma) {
+  const token = authorization?.match(/^Bearer (\S+)$/i)?.[1];
+  if (!token || !isTemporaryCustomizationToken(token)) return null;
+  const link = await db.temporaryCustomizationLink.findUnique({
+    where: { tokenHash: temporaryCustomizationHash(token), expiresAt: { gt: new Date() }, invoice: customizationInvoiceFilter },
+    include: { invoice: true }
+  });
+  if (!link) return null;
+  const eligible = invoiceCustomizationOptions(link.invoice.metadata);
+  if (!link.options.length || !link.options.every((id) => eligible.includes(id as CustomizationOption))) return null;
+  return { ...link, options: link.options as CustomizationOption[] };
 }
 
 invoiceRoutes.get("/customization/:token", async (req, res, next) => {
   try {
+    res.set("Cache-Control", "no-store");
+    if (req.params.token === "temporary") {
+      const grant = await resolveTemporaryLink(req.get("Authorization"));
+      if (!grant) return res.status(404).json({ error: TEMPORARY_LINK_ERROR });
+      const payload = toInvoicePayload(grant.invoice);
+      return res.json({
+        eventAddress: payload.eventAddress ?? grant.invoice.eventAddress ?? "",
+        options: grant.options,
+        quotation: {
+          serviceDates: payload.quotation.serviceDates,
+          customizationOptions: payload.quotation.customizationOptions
+        }
+      });
+    }
     const invoice = await invoiceForCustomizationToken(req.params.token);
     if (!invoice) return res.status(404).json({ error: "This customization link is invalid or a payment receipt has not been uploaded." });
     const payload = toInvoicePayload(invoice);
@@ -63,20 +81,42 @@ invoiceRoutes.post("/customization/:token", async (req, res, next) => {
   const uploads: CloudinaryUpload[] = [];
   let committed = false;
   try {
-    const invoice = await invoiceForCustomizationToken(req.params.token);
-    if (!invoice) return res.status(404).json({ error: "This customization link is invalid or a payment receipt has not been uploaded." });
+    res.set("Cache-Control", "no-store");
+    const temporary = req.params.token === "temporary";
+    const authorization = req.get("Authorization");
+    const grant = temporary ? await resolveTemporaryLink(authorization) : null;
+    const invoice = temporary ? grant?.invoice : await invoiceForCustomizationToken(req.params.token);
+    if (!invoice) return res.status(404).json({ error: temporary ? TEMPORARY_LINK_ERROR : "This customization link is invalid or a payment receipt has not been uploaded." });
     if ((invoice.metadata as any)?.customizationSubmission?.submittedAt) return res.json({ ok: true, invoiceNo: invoice.invoiceNo });
     const multipart = await parseMultipartRequest(req, 40 * 1024 * 1024);
     const data = JSON.parse(multipart.fields.payload ?? "{}");
     if (!Array.isArray(data.acknowledgements) || data.acknowledgements.length !== 5 || !data.acknowledgements.every((value: unknown) => value === true)) return res.status(400).json({ error: "Complete all required acknowledgements before submitting." });
     const metadata = (invoice.metadata ?? {}) as any;
-    const allowedKinds = customizationKinds(metadata.quotation ?? {});
+    const allowedKinds = new Set<string>((grant?.options ?? invoiceCustomizationOptions(invoice.metadata)).map((id) => customizationOptions[id].field));
     const filesByField = new Map(multipart.files.map((file) => [file.fieldName, file]));
     const invalidField = [...filesByField.keys()].find((fieldName) => {
       const kind = fieldName === "customMenu" ? fieldName : fieldName.split(":")[0];
       return !allowedKinds.has(kind);
     });
     if (invalidField) return res.status(400).json({ error: "This customization type is not included in the confirmed invoice." });
+    if (grant) {
+      const missingArtwork = grant.options.some((option) => {
+        if (option === "menu") return !filesByField.has("customMenu");
+        if (option === "latte") return !filesByField.has("latteArt:original") || !filesByField.has("latteArt:final");
+        const mode = metadata.quotation?.customizationOptions?.[option === "foamBoard" ? "cart" : option]?.mode;
+        const keys: string[] = mode === "per-date" ? (metadata.quotation?.serviceDates ?? []).map((date: { serviceDate: string }) => date.serviceDate) : ["shared"];
+        if (option === "foamBoard") return keys.some((key) => !filesByField.has(`foamBoard:original:${key}`) || !filesByField.has(`foamBoard:final:${key}`));
+        if (option === "sticker") return keys.some((key) => !filesByField.has(`sticker:${key}:0`) || !filesByField.has(`sticker:final:${key}:hot`) || !filesByField.has(`sticker:final:${key}:cold`));
+        return keys.some((key) => !filesByField.has(`${option}:${key}:0`) || !filesByField.has(`${option}:final:${key}`));
+      });
+      if (missingArtwork) return res.status(400).json({ error: "Upload the artwork for every selected design before submitting." });
+      if (typeof data.eventAddress !== "string" || !data.eventAddress.trim() ||
+        !["Full Black", "White Top", "Custom"].includes(data.dressCode) ||
+        !["Indoor", "Partially Shaded", "Outdoors Non-Shaded"].includes(data.environment) ||
+        (data.dressCode === "Custom" && (typeof data.customDressCode !== "string" || !data.customDressCode.trim()))) {
+        return res.status(400).json({ error: "Complete the required event details before submitting." });
+      }
+    }
 
     const invoiceFiles: Prisma.InvoiceFileCreateManyInput[] = [];
     const invoiceFileMetadata: Array<Record<string, unknown>> = [];
@@ -110,8 +150,24 @@ invoiceRoutes.post("/customization/:token", async (req, res, next) => {
       }
     }
 
-    const setup = { acknowledgements: data.acknowledgements, artworkFiles: invoiceFileMetadata, eventAddress: String(data.eventAddress ?? ""), dressCode: String(data.dressCode ?? ""), customDressCode: String(data.customDressCode ?? ""), environment: String(data.environment ?? ""), environmentNotes: String(data.environmentNotes ?? ""), submittedAt: new Date().toISOString() };
-    committed = await prisma.$transaction((tx) => finalizeCustomization(tx, invoice.id, setup, invoiceFiles, customizationFiles));
+    const uploadedKinds = new Set([...filesByField.keys()].map((field) => field.split(":")[0]));
+    const designOptions = invoiceCustomizationOptions(invoice.metadata).filter((option) => uploadedKinds.has(customizationOptions[option].field));
+    const setup = { acknowledgements: data.acknowledgements, artworkFiles: invoiceFileMetadata, designOptions, eventAddress: String(data.eventAddress ?? ""), dressCode: String(data.dressCode ?? ""), customDressCode: String(data.customDressCode ?? ""), environment: String(data.environment ?? ""), environmentNotes: String(data.environmentNotes ?? ""), submittedAt: new Date().toISOString() };
+    committed = await prisma.$transaction(async (tx) => {
+      if (grant) {
+        await tx.$queryRaw`SELECT "id" FROM "Invoice" WHERE "id" = ${invoice.id} FOR UPDATE`;
+        if (!(await resolveTemporaryLink(authorization, tx))) throw new FinalSubmissionError(TEMPORARY_LINK_ERROR);
+      }
+      const completed = await finalizeCustomization(tx, invoice.id, setup, invoiceFiles, customizationFiles);
+      if (completed && hasGoogleEventArchive()) {
+        const finalized = await tx.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
+        await archiveGoogleEvent({
+          invoice: finalized, setup,
+          files: [...filesByField].map(([slot, file]) => ({ ...file, slot }))
+        });
+      }
+      return completed;
+    }, { timeout: 120_000 });
     res.json({ ok: true, invoiceNo: invoice.invoiceNo });
   } catch (error) {
     if (error instanceof FinalSubmissionError || isUniqueConflict(error, "date")) {
@@ -134,18 +190,6 @@ invoiceRoutes.get("/next-number", async (_req, res, next) => {
 
 invoiceRoutes.post("/", (_req, res) => {
   res.status(410).json({ error: "Invoice generation is handled by Hour Coffee after quotation review." });
-});
-
-invoiceRoutes.get("/", async (_req, res, next) => {
-  try {
-    const invoices = await prisma.invoice.findMany({
-      orderBy: { createdAt: "desc" },
-      include: { paymentReceipts: true, customizationFiles: true, invoiceFiles: true }
-    });
-    res.json(invoices.map(toInvoicePayload));
-  } catch (error) {
-    next(error);
-  }
 });
 
 invoiceRoutes.get("/:invoiceNo", async (req, res, next) => {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Card } from "../../../components/common/Card";
 import { StepNavigation } from "../../../components/common/StepNavigation";
 import { ArtworkCustomizer } from "../../../components/customization/ArtworkCustomizer";
@@ -11,13 +11,14 @@ import { FoamBoardCustomizer } from "../../../components/customization/FoamBoard
 import { AcknowledgementsStep, acknowledgementLabels } from "../../../components/invoice/AcknowledgementsStep";
 import { EventDetailsStep } from "../../../components/invoice/EventDetailsStep";
 import { LATTE_PHYSICAL, MENU_PHYSICAL } from "../../../lib/customization-layout";
-import { getCustomerCustomizationSteps } from "../../../lib/customization-flow";
-import { loadCustomization, submitCustomization } from "../../../lib/customization-storage";
+import { getCustomerCustomizationSteps, type CustomerCustomizationStep } from "../../../lib/customization-flow";
+import { loadCustomization, loadTemporaryCustomization, submitCustomization, type CustomizationFormData } from "../../../lib/customization-storage";
 import type { CustomizationByDate } from "../../../types/customization";
-import type { InvoiceDetails, InvoiceUploadFile } from "../../../types/invoice";
+import type { InvoiceUploadFile } from "../../../types/invoice";
 
-export function CustomizationFlow({ token, onComplete }: { token: string; onComplete?: () => void }) {
-  const [invoice, setInvoice] = useState<InvoiceDetails | null>(null);
+export function CustomizationFlow({ token, onComplete, temporary = false }: { token: string; onComplete?: () => void; temporary?: boolean }) {
+  const [invoice, setInvoice] = useState<CustomizationFormData | null>(null);
+  const [designSteps, setDesignSteps] = useState<CustomerCustomizationStep[]>([]);
   const [acknowledgements, setAcknowledgements] = useState<boolean[]>(acknowledgementLabels.map(() => false));
   const [stepIndex, setStepIndex] = useState(0);
   const [eventAddress, setEventAddress] = useState("");
@@ -35,20 +36,41 @@ export function CustomizationFlow({ token, onComplete }: { token: string; onComp
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [complete, setComplete] = useState(false);
+  const finishing = useRef(false);
 
-  useEffect(() => { loadCustomization(token).then((loaded) => { setInvoice(loaded); setEventAddress(loaded.eventAddress || ""); setActiveDate(loaded.quotation.serviceDates[0]?.serviceDate ?? ""); }).catch((reason) => setError(reason instanceof Error ? reason.message : "Unable to open customization.")); }, [token]);
-  const steps = useMemo(() => invoice ? ["acknowledgements", ...getCustomerCustomizationSteps(invoice.quotation)] : [], [invoice]);
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      try {
+        const loaded = temporary ? await loadTemporaryCustomization(token).then((form) => ({
+          form,
+          steps: ["details", ...form.options, "finish"] satisfies CustomerCustomizationStep[]
+        })) : await loadCustomization(token).then((form) => ({ form, steps: getCustomerCustomizationSteps(form.quotation) }));
+        if (!active) return;
+        setDesignSteps(loaded.steps);
+        setInvoice(loaded.form);
+        setEventAddress(loaded.form.eventAddress || "");
+        setActiveDate(loaded.form.quotation.serviceDates[0]?.serviceDate ?? "");
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : "Unable to open customization.");
+      }
+    }
+    void load();
+    return () => { active = false; };
+  }, [token, temporary]);
+  const steps = useMemo(() => ["acknowledgements", ...designSteps], [designSteps]);
   const current = steps[stepIndex];
 
   async function finish() {
-    if (!invoice) return;
+    if (!invoice || finishing.current) return;
+    finishing.current = true;
     setSubmitting(true); setError("");
     try {
-      await submitCustomization(token, { acknowledgements, eventAddress, dressCode, customDressCode, environment, environmentNotes, cartDesigns, sleeveDesigns, stickerDesigns, foamBoardDesigns, customMenu, latteArt });
+      await submitCustomization(token, { acknowledgements, eventAddress, dressCode, customDressCode, environment, environmentNotes, cartDesigns, sleeveDesigns, stickerDesigns, foamBoardDesigns, customMenu, latteArt }, temporary);
       setComplete(true);
       onComplete?.();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Unable to submit customization."); }
-    finally { setSubmitting(false); }
+    finally { finishing.current = false; setSubmitting(false); }
   }
 
   function continueStep() {

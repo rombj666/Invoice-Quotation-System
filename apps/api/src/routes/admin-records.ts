@@ -4,6 +4,7 @@ import { validateChargeInput } from "./admin-quotation-extra-charges";
 import { InvoiceItemType, InvoiceStatus, PaymentStatus, Prisma, QuotationStatus } from "@prisma/client";
 import { Router } from "express";
 import { cloudinaryFolders, deleteCloudinaryImage, deleteCloudinaryPdf, uploadCloudinaryBuffer } from "../services/cloudinary.service";
+import { archiveGoogleEvent } from "../services/google-event-archive";
 import { CART_SELECTION_ERROR, hasCartAddonConflict } from "../utils/addons";
 import { toInvoicePayload } from "../utils/invoice-payload";
 import { parseMultipartRequest } from "../utils/multipart";
@@ -332,8 +333,9 @@ adminRecordRoutes.post("/quotations/:quotationNo/generate-invoice", async (req, 
         include: { paymentReceipts: true, customizationFiles: true, invoiceFiles: true }
       });
       await tx.quotation.update({ where: { id: current.id }, data: { status: "GENERATED_INVOICE", metadata: toJsonValue({ ...quotationMetadata, portalToken: typeof quotationMetadata.portalToken === "string" ? quotationMetadata.portalToken : randomBytes(32).toString("base64url") }), statusHistory: { create: { fromStatus: lockedQuotation.status, toStatus: "GENERATED_INVOICE", changedBy: "admin", changeSummary: `Generated invoice ${invoiceNo}.` } } } });
+      await archiveGoogleEvent({ invoice: created, files: [{ ...pdfFile, slot: "invoice-pdf" }] });
       return created;
-    });
+    }, { timeout: 120_000 });
     res.status(201).json(toInvoicePayload(invoice));
   } catch (error) {
     if (uploadedPdfPublicId) void deleteCloudinaryPdf(uploadedPdfPublicId).catch(() => undefined);
@@ -371,13 +373,19 @@ adminRecordRoutes.post("/invoices/:invoiceNo/receipt", async (req, res, next) =>
     if (!upload) throw new Error("Unable to upload payment receipt.");
     uploaded = { publicId: upload.cloudinaryPublicId, mimeType: upload.mimeType };
     const updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Invoice" WHERE "id" = ${invoice.id} FOR UPDATE`;
+      const current = await tx.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
+      if (current.status === "CANCELLED") throw new QuotationReadOnlyError("This invoice has been cancelled and cannot accept a receipt.");
       await tx.paymentReceipt.create({ data: { invoiceId: invoice.id, fileUrl: upload.fileUrl, cloudinaryPublicId: upload.cloudinaryPublicId, fileName: file.fileName, mimeType: upload.mimeType, status: "RECEIPT_UPLOADED" } });
       await tx.invoice.update({ where: { id: invoice.id }, data: { paymentStatus: "RECEIPT_UPLOADED" } });
-      return tx.invoice.findUniqueOrThrow({ where: { id: invoice.id }, include: { paymentReceipts: true, customizationFiles: true, invoiceFiles: true, internalNotes: { orderBy: { createdAt: "desc" } }, statusHistory: { orderBy: { createdAt: "desc" } } } });
-    });
+      const record = await tx.invoice.findUniqueOrThrow({ where: { id: invoice.id }, include: { paymentReceipts: true, customizationFiles: true, invoiceFiles: true, internalNotes: { orderBy: { createdAt: "desc" } }, statusHistory: { orderBy: { createdAt: "desc" } } } });
+      await archiveGoogleEvent({ invoice: record, files: [{ ...file, slot: "payment-receipt" }] });
+      return record;
+    }, { timeout: 120_000 });
     res.status(201).json(toInvoicePayload(updated));
   } catch (error) {
     if (uploaded) void (uploaded.mimeType === "application/pdf" ? deleteCloudinaryPdf(uploaded.publicId) : deleteCloudinaryImage(uploaded.publicId)).catch(() => undefined);
+    if (error instanceof QuotationReadOnlyError) return res.status(409).json({ error: error.message });
     next(error);
   }
 });
@@ -426,11 +434,16 @@ adminRecordRoutes.patch("/invoices/:invoiceNo", async (req, res, next) => {
     const metadata = toJsonValue({ ...before, ...storedData, invoiceNo, receiptDataUrl: undefined, pricingSnapshot: { subtotal: pricing.subtotal, discountAmount: pricing.discountAmount, total: pricing.total } });
 
     const updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Invoice" WHERE "id" = ${current.id} FOR UPDATE`;
+      const latest = await tx.invoice.findUniqueOrThrow({ where: { id: current.id }, select: { updatedAt: true } });
+      if (latest.updatedAt.getTime() !== current.updatedAt.getTime()) {
+        throw new QuotationReadOnlyError("The invoice has changed. Refresh it before saving.");
+      }
       await tx.invoiceItem.deleteMany({ where: { invoiceId: current.id } });
       if (String(data.internalNote ?? "").trim()) {
         await tx.internalNote.create({ data: { invoiceId: current.id, note: String(data.internalNote).trim(), createdBy: "admin" } });
       }
-      return tx.invoice.update({
+      const record = await tx.invoice.update({
         where: { id: current.id },
         data: {
           invoiceNo,
@@ -447,11 +460,14 @@ adminRecordRoutes.patch("/invoices/:invoiceNo", async (req, res, next) => {
         },
         include: { paymentReceipts: true, customizationFiles: true, invoiceFiles: true, internalNotes: { orderBy: { createdAt: "desc" } }, statusHistory: { orderBy: { createdAt: "desc" } } }
       });
-    });
+      await archiveGoogleEvent({ invoice: record, files: [{ ...pdfFile, slot: "invoice-pdf" }] });
+      return record;
+    }, { timeout: 120_000 });
     void deleteCloudinaryPdf(current.invoicePdfPublicId).catch(() => undefined);
     res.json(toInvoicePayload(updated));
   } catch (error) {
     if (newPdfPublicId) void deleteCloudinaryPdf(newPdfPublicId).catch(() => undefined);
+    if (error instanceof QuotationReadOnlyError) return res.status(409).json({ error: error.message });
     next(error);
   }
 });

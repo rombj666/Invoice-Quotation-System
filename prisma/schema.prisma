@@ -193,6 +193,7 @@ model Invoice {
   items               InvoiceItem[]
   paymentReceipts     PaymentReceipt[]
   customizationFiles  CustomizationFile[]
+  temporaryCustomizationLink TemporaryCustomizationLink?
   invoiceFiles        InvoiceFile[]
   internalNotes       InternalNote[]
   statusHistory       StatusHistory[]
@@ -204,6 +205,14 @@ model Invoice {
   @@index([status])
   @@index([paymentStatus])
   @@index([createdAt])
+}
+
+model TemporaryCustomizationLink {
+  invoiceId String   @id
+  invoice   Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+  options   String[]
 }
 
 model InvoiceItem {

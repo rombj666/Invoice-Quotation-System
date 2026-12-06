@@ -20,10 +20,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export function loadAllInvoices(): Promise<InvoiceDetails[]> {
-  return request<InvoiceDetails[]>("/api/invoices");
-}
-
 export async function getNextInvoiceNo(): Promise<string> {
   const payload = await request<{ invoiceNo: string }>("/api/invoices/next-number");
   return payload.invoiceNo;

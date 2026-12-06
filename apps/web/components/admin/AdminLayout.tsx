@@ -7,7 +7,6 @@ import { useEffect, useState, type ReactNode } from "react";
 const navigation = [
   { href: "/admin", label: "Dashboard", exact: true },
   { href: "/admin/quotations", label: "Quotation List" },
-  { href: "/admin/invoices", label: "Invoice List" },
   { href: "/admin/lock-dates", label: "Lock Dates" }
 ];
 

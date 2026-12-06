@@ -141,8 +141,8 @@ export default function AdminInvoiceDetailPage() {
       <main className="hc-page admin-page">
         <Card>
           <h1>Invoice not found</h1>
-          <Link className="hc-button hc-button-secondary" href="/admin/invoices">
-            Back to Invoice List
+          <Link className="hc-button hc-button-secondary" href="/admin/quotations">
+            Back to quotations
           </Link>
         </Card>
       </main>
@@ -163,7 +163,7 @@ export default function AdminInvoiceDetailPage() {
   }
 
   return <main className="admin-page"><Card className="admin-card">
-    <AdminSectionEditor title={invoice.invoiceNo} backHref="/admin/invoices" activeSection={activeSection} onSectionChange={setActiveSection}
+    <AdminSectionEditor title={invoice.invoiceNo} backHref={`/admin/quotations/${encodeURIComponent(quotation.quotationNo)}`} activeSection={activeSection} onSectionChange={setActiveSection}
       actions={<><button type="button" aria-pressed={activeSection === "summary"} onClick={() => setActiveSection("summary")}>Summary</button>
 <Link href={`/admin/invoices/${invoice.invoiceNo}/edit`}>Edit Invoice</Link>
 <button type="button" onClick={loadPortalLink} disabled={!invoice.receiptUrl && !invoice.receiptDataUrl}>Customization Link</button>

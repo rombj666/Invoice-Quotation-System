@@ -9,7 +9,7 @@ import { useEffect, useState } from "react";
 import { Card } from "../../../../../components/common/Card";
 import { InvoicePreview } from "../../../../../components/invoice/InvoicePreview";
 import { generateAdminInvoice, prepareAdminQuotationEdit } from "../../../../../lib/admin-api";
-import { getNextInvoiceNo, loadAllInvoices } from "../../../../../lib/invoice-storage";
+import { getNextInvoiceNo } from "../../../../../lib/invoice-storage";
 import { generatePdfBlob } from "../../../../../lib/pdf-document";
 import { loadQuotationByNo } from "../../../../../lib/quotation-storage";
 import type { InvoiceDetails } from "../../../../../types/invoice";
@@ -34,11 +34,10 @@ export default function GenerateInvoicePage() {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    Promise.all([loadQuotationByNo(params.quotationNo), loadAllInvoices(), getNextInvoiceNo()])
-      .then(([loaded, invoices, nextNo]) => {
-        const existing = invoices.find((item) => item.quotation.quotationNo === params.quotationNo);
-        if (existing) return router.replace(`/admin/invoices/${existing.invoiceNo}`);
+    Promise.all([loadQuotationByNo(params.quotationNo), getNextInvoiceNo()])
+      .then(([loaded, nextNo]) => {
         if (!loaded) return setError("Quotation not found.");
+        if (loaded.invoiceNo) return router.replace(`/admin/invoices/${encodeURIComponent(loaded.invoiceNo)}`);
         if ((loaded.status ?? "PENDING_APPROVAL") !== "PENDING_APPROVAL" || loaded.hasInvoice) return setError("Only pending approval quotations without an invoice can generate an invoice.");
         setEventAddress(loaded.fullAddress || loaded.location || "");
         setQuotation({ ...structuredClone(loaded), invoiceServiceTiming: true, totalCups: undefined, serviceDuration: undefined, serviceDates: loaded.serviceDates.map((date) => ({ ...date, durationMode: undefined })) });
