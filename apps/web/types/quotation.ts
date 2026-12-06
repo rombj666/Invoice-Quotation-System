@@ -68,6 +68,7 @@ export type QuotationPricingPreview = {
   validationMessages: string[];
   finalTotal: number;
   subtotal: number;
+  discountAmount: number;
   packageDisplay: FixedPackageDisplay;
   selectedItems: string[];
   averageCupsPerDay: number;
@@ -148,6 +149,7 @@ export type QuotationData = {
   invoiceServiceTiming?: boolean;
   id?: string;
   quotationNo: string;
+  submissionToken?: string;
   status?: "PENDING_APPROVAL" | "GENERATED_INVOICE" | "COMPLETED";
   createdAt?: string;
   quotationPdfUrl?: string;

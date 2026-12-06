@@ -6,14 +6,13 @@ import { quotationRoutes } from "./routes/quotations";
 import { quotationTrackingRoutes } from "./routes/quotation-tracking";
 import { adminLockedDateRoutes, lockedDateRoutes } from "./routes/locked-dates";
 import { adminDashboardRoutes } from "./routes/admin-dashboard";
-import { adminRecordRoutes } from "./routes/admin-records";
-import { adminQuotationExtraChargeRoutes } from "./routes/admin-quotation-extra-charges";
-import { adminBeverageRoutes, beverageRoutes } from "./routes/beverages";
-import { adminPackageRoutes, packageRoutes } from "./routes/packages";
+import { beverageRoutes } from "./routes/beverages";
+import { packageRoutes } from "./routes/packages";
 import { customerRoutes } from "./routes/customers";
 import { notificationRoutes } from "./routes/notifications";
 import { portalRoutes } from "./routes/portal";
 import { botCustomizationRoutes } from "./routes/bot-customization";
+import { archivedInvoiceRoutes, eventCustomerRoutes } from "./routes/event-customization";
 
 const app = express();
 app.use(cors());
@@ -32,15 +31,14 @@ app.use("/api/packages", packageRoutes);
 app.use("/api/invoices", invoiceRoutes);
 app.use("/api/portal", portalRoutes);
 app.use("/api/admin/customization-links", botCustomizationRoutes);
+app.use("/api/event-customization", eventCustomerRoutes);
+app.use("/api/admin/archived-invoices", archivedInvoiceRoutes);
 app.use("/api/files", fileRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/customers", customerRoutes);
-app.use("/api/admin/packages", adminPackageRoutes);
-app.use("/api/admin/beverages", adminBeverageRoutes);
 app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/admin/lock-dates", adminLockedDateRoutes);
-app.use("/api/admin/quotations", adminQuotationExtraChargeRoutes);
-app.use("/api/admin", adminRecordRoutes);
+app.use("/api/admin", (_req, res) => res.status(410).json({ error: "This website admin action is retired. Use the Google archive and Grok workflow." }));
 
 export const apiErrorHandler: express.ErrorRequestHandler = (error, _req, res, _next) => {
   if (error && typeof error === "object" && "type" in error && error.type === "entity.too.large") {

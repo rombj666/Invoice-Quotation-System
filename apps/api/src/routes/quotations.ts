@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { Prisma, QuotationStatus } from "@prisma/client";
 import {
   CART_STYLE_LABELS,
@@ -5,6 +6,7 @@ import {
   calculateQuotationPricing as calculateFixedPackagePricing,
   validatePricingInput,
   getQuotationBaristaPricing,
+  getCustomizationOptions,
   type CartStyle,
   type PackageCode,
   type PackageOptionCode,
@@ -12,36 +14,16 @@ import {
 } from "@hour-coffee/shared";
 import { Router } from "express";
 import { getServiceHoursExact } from "../utils/pricing";
-import { cloudinaryFolders, deleteCloudinaryPdf, uploadCloudinaryBuffer } from "../services/cloudinary.service";
+import { archiveNumberlessEvent } from "../services/google-event-archive";
+import { lockEvent } from "../services/event-customization";
 import { prisma } from "../utils/prisma";
 import { toInvoicePayload } from "../utils/invoice-payload";
 import { parseMultipartRequest } from "../utils/multipart";
 import { getFixedPackages } from "./packages";
 import { isTrackingId, recordQuotationTracking } from "../services/quotation-tracking";
-import { sendNotification } from "../services/notifications";
-import { isUniqueConflict } from "../utils/state-machine";
 
 export const quotationRoutes = Router();
 const LOCKED_DATE_MESSAGE = "One or more selected dates are no longer available. Please choose another date.";
-
-type QuotationPdfLogDetails = {
-  quotationId: string | null;
-  quotationNo: string | null;
-  success: boolean;
-  secureUrl?: string | null;
-  publicId?: string | null;
-  error?: string;
-  bytes?: number;
-};
-
-function logQuotationPdf(stage: "pdf_generation" | "cloudinary_upload" | "database_save", details: QuotationPdfLogDetails): void {
-  const log = details.success ? console.info : console.error;
-  log(`[quotation-pdf] ${stage}`, details);
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Unknown error";
-}
 
 export function toQuotationPayload(record: any) {
   const metadata = record.metadata ?? {};
@@ -116,30 +98,6 @@ async function findMatchingCustomers(input: { name: unknown; phone: unknown; ema
   return candidates.filter((customer) => customerIdentityMatches(customer, input, true));
 }
 
-async function getNextQuotationNo(): Promise<string> {
-  const [result] = await prisma.$queryRaw<Array<{ highestNumber: number }>>(Prisma.sql`
-    SELECT COALESCE(MAX(SUBSTRING("quotationNo" FROM 2)::INTEGER), 0)::INTEGER AS "highestNumber"
-    FROM "Quotation"
-    WHERE "quotationNo" ~ '^Q[0-9]{5}$'
-  `);
-  // Auto-avoid already-used numbers: walk upward until an unused number is
-  // found (handles gaps left by cancelled records or concurrent inserts).
-  let nextNumber = result.highestNumber + 1;
-  for (;;) {
-    if (nextNumber > 99999) throw new Error("Quotation number range exhausted.");
-    const candidate = `Q${String(nextNumber).padStart(5, "0")}`;
-    const taken = await prisma.quotation.findUnique({ where: { quotationNo: candidate }, select: { id: true } });
-    if (!taken) return candidate;
-    nextNumber += 1;
-  }
-}
-
-function isQuotationNoConflict(error: unknown): boolean {
-  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") return false;
-  const target = error.meta?.target;
-  return Array.isArray(target) ? target.includes("quotationNo") : String(target ?? "").includes("quotationNo");
-}
-
 function minimumServiceDateIso(now = new Date()): string {
   const date = new Date(now);
   date.setHours(0, 0, 0, 0);
@@ -189,6 +147,7 @@ function publicPricingPreview(pricing: ReturnType<typeof calculateFixedPackagePr
     validationMessages: [],
     finalTotal: pricing.finalTotal,
     subtotal: pricing.subtotal,
+    discountAmount: pricing.discountAmount,
     extendedDayCharge: pricing.extendedDayCharge,
     packageDisplay,
     selectedItems,
@@ -202,13 +161,7 @@ function publicPricingPreview(pricing: ReturnType<typeof calculateFixedPackagePr
   };
 }
 
-quotationRoutes.get("/next-number", async (_req, res, next) => {
-  try {
-    res.json({ quotationNo: await getNextQuotationNo() });
-  } catch (error) {
-    next(error);
-  }
-});
+quotationRoutes.get("/next-number", (_req, res) => res.status(410).json({ error: "Quotation numbers are managed outside the website." }));
 
 quotationRoutes.post("/preview", async (req, res, next) => {
   try {
@@ -229,49 +182,14 @@ quotationRoutes.post("/", async (req, res, next) => {
     const isMultipart = req.headers["content-type"]?.includes("multipart/form-data");
     const multipart = isMultipart ? await parseMultipartRequest(req, 30 * 1024 * 1024) : null;
     const incomingData = multipart ? JSON.parse(multipart.fields.payload ?? "{}") : req.body;
-    const submittedQuotationNo = String(incomingData.quotationNo ?? "").trim().toUpperCase() || null;
-    const tracking = incomingData.quotationTracking;
+    const tracking = incomingData?.quotationTracking;
     if (!isTrackingId(tracking?.visitorId) || !isTrackingId(tracking?.sessionId)) {
       return res.status(400).json({ error: "A valid daily quotation session is required." });
     }
-    // Idempotency: reject a resubmission that carries the same unique token.
-    const submissionToken = String(incomingData.submissionToken ?? "").trim() || undefined;
-    if (submissionToken) {
-      const duplicate = await prisma.quotation.findUnique({ where: { submissionToken }, select: { quotationNo: true, status: true } });
-      if (duplicate) {
-        return res.status(409).json({
-          code: "ALREADY_SUBMITTED",
-          error: "This quotation was already submitted. Please use the confirmation number shown after your first submission.",
-          quotationNo: duplicate.quotationNo
-        });
-      }
-    }
-    const quotationPdfFile = multipart?.files.find((file) => file.fieldName === "quotationPdf");
-    if (!quotationPdfFile) {
-      logQuotationPdf("pdf_generation", {
-        quotationId: null,
-        quotationNo: submittedQuotationNo,
-        success: false,
-        error: "Generated quotation PDF was missing from the submission."
-      });
-      return res.status(400).json({ error: "Quotation submission failed because the generated PDF was not received. Please try again." });
-    }
-    if (quotationPdfFile.mimeType !== "application/pdf" || quotationPdfFile.buffer.length === 0) {
-      logQuotationPdf("pdf_generation", {
-        quotationId: null,
-        quotationNo: submittedQuotationNo,
-        success: false,
-        error: quotationPdfFile.buffer.length === 0 ? "Generated quotation PDF was empty." : `Unexpected PDF MIME type: ${quotationPdfFile.mimeType}`,
-        bytes: quotationPdfFile.buffer.length
-      });
-      return res.status(400).json({ error: "The submitted quotation document must be a PDF." });
-    }
-    logQuotationPdf("pdf_generation", {
-      quotationId: null,
-      quotationNo: submittedQuotationNo,
-      success: true,
-      bytes: quotationPdfFile.buffer.length
-    });
+    const token = typeof incomingData.submissionToken === "string" ? incomingData.submissionToken : "";
+    const submissionToken = /^[a-f0-9-]{36}$/i.test(token) ? token.toLowerCase() : randomUUID();
+    // Keep an opaque request key in the historical schema field. It is not a commercial document number.
+    const quotationNo = `inquiry_${createHash("sha256").update(submissionToken).digest("hex").slice(0, 32)}`;
     const parsedPricing = parseFixedPricingInput(incomingData);
     if (parsedPricing.error || !parsedPricing.input) return res.status(400).json({ error: parsedPricing.error ?? "Invalid quotation configuration." });
     const packageDisplay = (await getFixedPackages()).find((item) => incomingData.selectedPackageId ? item.id === String(incomingData.selectedPackageId) : item.code === parsedPricing.input!.packageCode);
@@ -396,68 +314,30 @@ quotationRoutes.post("/", async (req, res, next) => {
       }
     };
 
-    const requestedQuotationNo = String(data.quotationNo ?? "").trim().toUpperCase();
-    const quotationNo = await getNextQuotationNo();
-    if (requestedQuotationNo !== quotationNo) {
-      return res.status(409).json({
-        code: "QUOTATION_NUMBER_CONFLICT",
-        error: "The quotation number is no longer the next available number. Retrying with the current number.",
-        nextQuotationNo: quotationNo
-      });
-    }
-
-    const matchingCustomers = await findMatchingCustomers(data.customer);
-    const existingCustomer = matchingCustomers[0];
-    const customerData = {
-      name: data.customer.name.trim(),
-      phone: data.customer.phone,
-      email: data.customer.email.trim(),
-      companyName: data.customer.companyName || existingCustomer?.companyName || null,
-      companyRegNo: data.customer.companyRegNo || existingCustomer?.companyRegNo || null,
-      billingAddress: String(data.customer.billingAddress || existingCustomer?.billingAddress || "")
-    };
-    const customer = existingCustomer
-      ? await prisma.customer.update({ where: { id: existingCustomer.id }, data: customerData })
-      : await prisma.customer.create({ data: customerData });
-
-    let quotationPdfUpload: Awaited<ReturnType<typeof uploadCloudinaryBuffer>> = null;
-    let quotation: Prisma.QuotationGetPayload<{ include: { customer: true; extraCharges: true } }> | null = null;
-    try {
-      try {
-        quotationPdfUpload = await uploadCloudinaryBuffer(
-          quotationPdfFile,
-          cloudinaryFolders.quotationPdfs,
-          `${quotationNo}-${Date.now()}.pdf`
-        );
-        if (!quotationPdfUpload) throw new Error("Cloudinary returned no quotation PDF upload result.");
-        logQuotationPdf("cloudinary_upload", {
-          quotationId: null,
-          quotationNo,
-          success: true,
-          secureUrl: quotationPdfUpload.fileUrl,
-          publicId: quotationPdfUpload.cloudinaryPublicId
-        });
-      } catch (error) {
-        logQuotationPdf("cloudinary_upload", {
-          quotationId: null,
-          quotationNo,
-          success: false,
-          error: errorMessage(error)
-        });
-        return res.status(502).json({ error: "Quotation submission failed while uploading the PDF. Please try again." });
+    const quotation = await prisma.$transaction(async (tx) => {
+      await lockEvent(tx, quotationNo);
+      const duplicate = await tx.quotation.findUnique({ where: { submissionToken } });
+      if (duplicate) return duplicate;
+      await tx.$executeRaw`LOCK TABLE "LockedDate" IN SHARE MODE`;
+      if (await tx.lockedDate.findFirst({ where: { date: { in: selectedLockDates } }, select: { id: true } })) {
+        throw Object.assign(new Error(LOCKED_DATE_MESSAGE), { statusCode: 409 });
       }
-
-      quotation = await prisma.$transaction(async (tx) => {
-        // Keep a concurrent manual lock from being inserted between this check and save.
-        await tx.$executeRaw`LOCK TABLE "LockedDate" IN SHARE MODE`;
-        if (await tx.lockedDate.findFirst({ where: { date: { in: selectedLockDates } }, select: { id: true } })) {
-          throw new Error(LOCKED_DATE_MESSAGE);
-        }
+      const matchingCustomers = await findMatchingCustomers(data.customer);
+      const existingCustomer = matchingCustomers[0];
+      const customerData = {
+        name: customerName, phone: customerPhone, email: customerEmail,
+        companyName: data.customer.companyName || existingCustomer?.companyName || null,
+        companyRegNo: data.customer.companyRegNo || existingCustomer?.companyRegNo || null,
+        billingAddress: String(data.customer.billingAddress || existingCustomer?.billingAddress || "")
+      };
+      const customer = existingCustomer
+        ? await tx.customer.update({ where: { id: existingCustomer.id }, data: customerData })
+        : await tx.customer.create({ data: customerData });
         const savedQuotation = await tx.quotation.create({
         data: {
         quotationNo,
         customerId: customer.id,
-        submissionToken: submissionToken ?? null,
+        submissionToken,
         status: "PENDING_APPROVAL" as QuotationStatus,
         location: resolvedEventAddress,
         eventType: data.eventType === "Others" ? data.customEventType || data.eventType : String(data.eventType ?? ""),
@@ -465,9 +345,10 @@ quotationRoutes.post("/", async (req, res, next) => {
         discountPercent: data.discountPercent || 0,
         discountAmount: pricing.discountAmount,
         totalAmount: pricing.finalTotal,
-        quotationPdfUrl: quotationPdfUpload?.fileUrl ?? null,
-        quotationPdfPublicId: quotationPdfUpload?.cloudinaryPublicId ?? null,
-        metadata: toJsonValue({ ...data, quotationTracking: undefined, extraCharges: undefined, quotationNo }),
+        metadata: toJsonValue({
+          ...data, quotationTracking: undefined, submissionToken: undefined, extraCharges: undefined,
+          quotationNo: undefined, invoiceNo: undefined, portalToken: undefined
+        }),
         dates: {
           create: data.serviceDates.map((date: any) => ({
             serviceDate: new Date(`${date.serviceDate}T12:00:00`),
@@ -491,64 +372,29 @@ quotationRoutes.post("/", async (req, res, next) => {
         },
         include: { customer: true, extraCharges: { orderBy: { createdAt: "asc" }, include: { dates: { include: { quotationDate: true } } } } }
         });
-        await recordQuotationTracking(tx, tracking, "submittedAt");
-        return savedQuotation;
+      await archiveNumberlessEvent({
+        id: quotationNo, customerName, eventAddress: resolvedEventAddress,
+        dates: serviceDates, options: getCustomizationOptions(data), stage: "INQUIRY",
+        contact: { phone: customerPhone, email: customerEmail }, amount: Number(pricing.finalTotal),
+        notes: [
+          `Package: ${packageDisplay.name}`, `Cups: ${pricing.totalCups}`, `Service: ${serviceDuration}`,
+          `Included: ${publicPricingPreview(pricing, packageDisplay).selectedItems.join(", ")}`,
+          typeof incomingData.notes === "string" ? incomingData.notes.slice(0, 2000) : ""
+        ].filter(Boolean).join("\n"),
+        files: [{
+          slot: "inquiry", fileName: "details.json", mimeType: "application/json",
+          buffer: Buffer.from(JSON.stringify({
+            customer: customerData, eventAddress: resolvedEventAddress, serviceDates, package: data.packageSnapshot,
+            options: data.selectedOptions, addons: data.selectedAddons, pricing: data.pricingSnapshot,
+            notes: typeof incomingData.notes === "string" ? incomingData.notes.slice(0, 2000) : ""
+          }, null, 2))
+        }]
       });
-      logQuotationPdf("database_save", {
-        quotationId: quotation.id,
-        quotationNo: quotation.quotationNo,
-        success: true,
-        secureUrl: quotation.quotationPdfUrl,
-        publicId: quotation.quotationPdfPublicId
-      });
-    } catch (error) {
-      logQuotationPdf("database_save", {
-        quotationId: null,
-        quotationNo,
-        success: false,
-        secureUrl: quotationPdfUpload?.fileUrl,
-        publicId: quotationPdfUpload?.cloudinaryPublicId,
-        error: errorMessage(error)
-      });
-      if (quotationPdfUpload?.cloudinaryPublicId) {
-        await deleteCloudinaryPdf(quotationPdfUpload.cloudinaryPublicId).catch((cleanupError) => {
-          console.error("[quotation-pdf] failed_upload_cleanup", {
-            quotationId: null,
-            quotationNo,
-            publicId: quotationPdfUpload?.cloudinaryPublicId,
-            error: errorMessage(cleanupError)
-          });
-        });
-      }
-      if (error instanceof Error && error.message === LOCKED_DATE_MESSAGE) {
-        return res.status(409).json({ error: LOCKED_DATE_MESSAGE });
-      }
-      if (isQuotationNoConflict(error)) {
-        return res.status(409).json({
-          code: "QUOTATION_NUMBER_CONFLICT",
-          error: "The quotation number was just used. Retrying with the next available number.",
-          nextQuotationNo: await getNextQuotationNo()
-        });
-      }
-      if (isUniqueConflict(error, "submissionToken")) {
-        return res.status(409).json({
-          code: "ALREADY_SUBMITTED",
-          error: "This quotation was already submitted. Please use the confirmation number shown after your first submission."
-        });
-      }
-      return res.status(500).json({ error: "Quotation submission failed while saving the PDF. No successful submission was recorded. Please try again." });
-    }
+      await recordQuotationTracking(tx, tracking, "submittedAt");
+      return savedQuotation;
+    }, { timeout: 120_000 });
 
-    await sendNotification({
-      type: "QUOTATION_SUBMITTED",
-      recipient: { role: "admin", name: "Hour Coffee Admin" },
-      title: `New quotation ${quotationNo} from ${quotation.customer.name}`,
-      message: `${quotation.customer.name} (${quotation.customer.phone}) submitted quotation ${quotationNo} for ${pricing.finalTotal} RM.`,
-      referenceNo: quotationNo,
-      link: `/admin/quotations?no=${encodeURIComponent(quotationNo)}`
-    });
-
-    res.status(201).json(toQuotationPayload(quotation));
+    res.status(201).json({ requestId: quotation.quotationNo });
   } catch (error) {
     next(error);
   }
@@ -626,7 +472,10 @@ quotationRoutes.post("/history", async (req, res, next) => {
     const customers = await findMatchingCustomers(req.body);
     if (!customers.length) return res.json({ matched: false, quotations: [] });
     const quotations = await prisma.quotation.findMany({
-      where: { customerId: { in: customers.map((customer) => customer.id) } },
+      where: {
+        customerId: { in: customers.map((customer) => customer.id) },
+        NOT: { quotationNo: { startsWith: "inquiry_" } }
+      },
       orderBy: { createdAt: "desc" },
       include: {
         dates: { orderBy: { serviceDate: "asc" }, take: 1 },
@@ -673,48 +522,4 @@ quotationRoutes.post("/:quotationNo/summary", async (req, res, next) => {
   }
 });
 
-// Permanently delete quotations that do not have a protected invoice relation.
-quotationRoutes.delete("/:quotationNo", async (req, res, next) => {
-  try {
-    const result = await prisma.$transaction(async (tx) => {
-      const matches = await tx.quotation.findMany({
-        where: { quotationNo: req.params.quotationNo },
-        select: { id: true, quotationPdfPublicId: true },
-        take: 1
-      });
-      const candidate = matches[0];
-      if (!candidate) return { kind: "missing" as const };
-      await tx.$queryRaw`SELECT "id" FROM "Quotation" WHERE "id" = ${candidate.id} FOR UPDATE`;
-      const current = await tx.quotation.findUniqueOrThrow({
-        where: { id: candidate.id },
-        include: { invoices: { select: { id: true }, take: 1 } }
-      });
-      if (current.invoices.length) return { kind: "protected" as const };
-
-      await tx.customizationFile.updateMany({
-        where: { quotationDateId: { in: (await tx.quotationDate.findMany({ where: { quotationId: current.id }, select: { id: true } })).map((date) => date.id) } },
-        data: { quotationDateId: null }
-      });
-      await tx.quotationExtraChargeDate.deleteMany({ where: { extraCharge: { is: { quotationId: current.id } } } });
-      await tx.quotationDate.deleteMany({ where: { quotationId: current.id } });
-      await tx.quotationAddon.deleteMany({ where: { quotationId: current.id } });
-      await tx.quotationExtraCharge.deleteMany({ where: { quotationId: current.id } });
-      await tx.quotation.delete({ where: { id: current.id } });
-      return { kind: "deleted" as const, quotationPdfPublicId: current.quotationPdfPublicId };
-    });
-
-    if (result.kind === "missing") return res.status(404).json({ error: "Quotation not found." });
-    if (result.kind === "protected") return res.status(409).json({ error: "This quotation has an invoice and cannot be deleted." });
-    if (result.quotationPdfPublicId) {
-      await deleteCloudinaryPdf(result.quotationPdfPublicId).catch((error) => {
-        console.error("Unable to delete quotation PDF after permanently deleting its quotation.", error);
-      });
-    }
-    res.json({ deleted: true });
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") {
-      return res.status(409).json({ error: "This quotation is still referenced by another record and cannot be deleted." });
-    }
-    next(error);
-  }
-});
+quotationRoutes.delete("/:quotationNo", (_req, res) => res.status(410).json({ error: "The quotation list is read-only." }));

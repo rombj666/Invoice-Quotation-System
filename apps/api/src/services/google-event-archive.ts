@@ -126,6 +126,8 @@ async function writeSheetRow(request: GoogleRequest, settings: ArchiveConfig, ro
   // Preserve previously stored PDF and receipt pointers when this action uploads artwork only.
   row[13] ||= previous?.[13] ?? "";
   row[14] ||= previous?.[14] ?? "";
+  row[8] ||= previous?.[8] ?? "";
+  if (row[16] === "") row[16] = previous?.[16] ?? "";
   await request(target, {
     method: index < 0 ? "POST" : "PUT", headers, body: JSON.stringify({ values: [row] })
   });
@@ -139,14 +141,14 @@ async function findDriveFile(request: GoogleRequest, parentId: string, key: stri
   return (await (await request(`${DRIVE}/files?${query}`)).json() as { files: DriveFile[] }).files[0];
 }
 
-async function archiveFolder(request: GoogleRequest, parentId: string, input: ArchiveInput) {
-  const key = hash(input.invoice.quotationId);
+async function archiveFolder(request: GoogleRequest, parentId: string, recordId: string, name: string) {
+  const key = hash(recordId);
   const existing = await findDriveFile(request, parentId, key);
   if (existing) return existing;
   const response = await request(`${DRIVE}/files?supportsAllDrives=true&fields=id,webViewLink`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      name: `Invoice ${input.invoice.invoiceNo}`, mimeType: "application/vnd.google-apps.folder",
+      name, mimeType: "application/vnd.google-apps.folder",
       parents: [parentId], appProperties: { archiveKey: key }
     })
   });
@@ -182,7 +184,7 @@ export async function archiveGoogleEvent(input: ArchiveInput) {
   const settings = config();
   if (!settings) return;
   const request = await googleRequest(settings);
-  const folder = await archiveFolder(request, settings.folderId, input);
+  const folder = await archiveFolder(request, settings.folderId, input.invoice.quotationId, `Invoice ${input.invoice.invoiceNo}`);
   const uploaded = new Map<string, string>();
   for (const file of input.files ?? []) {
     const saved = await uploadFile(request, folder.id, file);
@@ -232,5 +234,64 @@ export async function searchGoogleEvents(query: string) {
   ).slice(0, 25).map((row) => ({
     customerName: row[1], quotationNo: row[2], invoiceNo: row[3],
     options: String(row[9] ?? "").split(",")
+  }));
+}
+
+type EventArchive = {
+  id: string;
+  customerName: string;
+  eventAddress: string;
+  dates: { serviceDate: string; startTime: string; endTime: string }[];
+  options: CustomizationOption[];
+  stage: "INQUIRY" | "INVOICED" | "BOOKED" | "COMPLETED";
+  sourceFileId?: string;
+  contact?: { phone: string; email: string };
+  notes?: string;
+  amount?: number;
+  setup?: ArchiveInput["setup"];
+  files?: ArchiveFile[];
+};
+
+export async function archiveNumberlessEvent(event: EventArchive) {
+  const settings = config();
+  if (!settings) throw Object.assign(new Error("Google archive is not configured."), { statusCode: 503 });
+  const request = await googleRequest(settings);
+  let source: (DriveFile & { trashed?: boolean; mimeType?: string }) | undefined;
+  if (event.sourceFileId) {
+    const params = new URLSearchParams({ supportsAllDrives: "true", fields: "id,mimeType,trashed,webViewLink" });
+    source = await (await request(`${DRIVE}/files/${encodeURIComponent(event.sourceFileId)}?${params}`)).json() as typeof source;
+    if (!source || source.trashed || source.mimeType !== "application/pdf") {
+      throw Object.assign(new Error("The source must be an accessible invoice PDF in Google Drive."), { statusCode: 400 });
+    }
+  }
+  const folder = await archiveFolder(request, settings.folderId, event.id, `Event - ${event.customerName}`);
+  for (const file of event.files ?? []) await uploadFile(request, folder.id, file);
+  const setup = event.setup;
+  const notes = [event.notes, setup?.environmentNotes, event.contact ? `Phone: ${event.contact.phone}\nEmail: ${event.contact.email}` : ""].filter(Boolean).join("\n");
+  await writeSheetRow(request, settings, [
+    event.id, event.customerName, "", "",
+    event.dates.map((date) => `${date.serviceDate} ${date.startTime}–${date.endTime}`).join("\n"),
+    setup?.eventAddress ?? event.eventAddress,
+    setup?.dressCode === "Custom" ? setup.customDressCode : setup?.dressCode ?? "",
+    setup?.environment ?? "", notes, event.options.join(","), "", event.stage,
+    folder.webViewLink || `https://drive.google.com/drive/folders/${folder.id}`,
+    source ? source.webViewLink || `https://drive.google.com/open?id=${source.id}` : "",
+    "", setup?.submittedAt ?? "", event.amount ?? ""
+  ]);
+}
+
+export async function listArchivedEvents(query: string, invoicesOnly = false) {
+  const settings = config();
+  if (!settings) return null;
+  const rows = await readSheet(await googleRequest(settings), settings);
+  const term = query.trim().toLowerCase();
+  return rows.slice(1).reverse().filter((row) => {
+    const known = invoicesOnly ? Boolean(row[13]) : /^(inquiry_|event_)/.test(row[0] ?? "");
+    return known && (!term || [row[0], row[1]].some((value) => String(value ?? "").toLowerCase().includes(term)));
+  }).slice(0, 100).map((row) => ({
+    id: row[0], customerName: row[1], eventDates: row[4] ?? "", eventAddress: row[5] ?? "",
+    options: String(row[9] ?? "").split(",").filter(Boolean),
+    status: row[11], folderUrl: row[12] ?? "", invoiceUrl: row[13] ?? "", submittedAt: row[15] ?? "",
+    ...(invoicesOnly ? {} : { notes: row[8] ?? "", amount: row[16] ?? "" })
   }));
 }

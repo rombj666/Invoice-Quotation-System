@@ -4,6 +4,7 @@ import { Router } from "express";
 import { customizationInvoiceFilter, invoiceCustomizationOptions, temporaryCustomizationHash } from "../services/temporary-customization";
 import { prisma } from "../utils/prisma";
 import { hasGoogleEventArchive, searchGoogleEvents } from "../services/google-event-archive";
+import { eventBotRoutes } from "./event-customization";
 
 const LINK_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -21,6 +22,8 @@ botCustomizationRoutes.use((req, res, next) => {
   }
   next();
 });
+
+botCustomizationRoutes.use(eventBotRoutes);
 
 botCustomizationRoutes.get("/invoices", async (req, res, next) => {
   try {

@@ -12,6 +12,6 @@ export default function TemporaryCustomizationPage() {
     window.addEventListener("hashchange", readLink);
     return () => window.removeEventListener("hashchange", readLink);
   }, []);
-  if (token && /^hc1_[A-Za-z0-9_-]{32}$/.test(token)) return <CustomizationFlow key={token} token={token} temporary />;
+  if (token && /^hc[12]_[A-Za-z0-9_-]{32}$/.test(token)) return <CustomizationFlow key={token} token={token} temporary />;
   return <main className="hc-page"><Card><h2>Customization</h2><p role="status">{token === null ? "Opening link…" : "This link is invalid. Please request a new link from Hour Coffee."}</p></Card></main>;
 }

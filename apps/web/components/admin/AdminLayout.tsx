@@ -1,20 +1,26 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
 
 const navigation = [
   { href: "/admin", label: "Dashboard", exact: true },
   { href: "/admin/quotations", label: "Quotation List" },
+  { href: "/admin/invoices", label: "Invoice List" },
   { href: "/admin/lock-dates", label: "Lock Dates" }
 ];
 
 export function AdminLayout({ children }: { children: ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [open, setOpen] = useState(false);
+  const visible = navigation.some((item) => item.href === pathname);
 
   useEffect(() => setOpen(false), [pathname]);
+  useEffect(() => {
+    if (!visible) router.replace("/admin");
+  }, [visible, router]);
 
   return (
     <div className="admin-shell">
@@ -31,7 +37,7 @@ export function AdminLayout({ children }: { children: ReactNode }) {
           })}
         </nav>
       </aside>
-      <div className="admin-main">{children}</div>
+      <div className="admin-main">{visible ? children : null}</div>
     </div>
   );
 }

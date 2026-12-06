@@ -215,6 +215,16 @@ model TemporaryCustomizationLink {
   options   String[]
 }
 
+model EventCustomization {
+  id           String    @id
+  sourceFileId String    @unique
+  inquiryId    String?   @unique
+  tokenHash    String?   @unique
+  expiresAt    DateTime?
+  completedAt  DateTime?
+  form         Json
+}
+
 model InvoiceItem {
   id          String          @id @default(cuid())
   invoiceId   String

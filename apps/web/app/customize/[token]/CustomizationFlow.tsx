@@ -44,11 +44,13 @@ export function CustomizationFlow({ token, onComplete, temporary = false }: { to
       try {
         const loaded = temporary ? await loadTemporaryCustomization(token).then((form) => ({
           form,
+          complete: form.completed ?? false,
           steps: ["details", ...form.options, "finish"] satisfies CustomerCustomizationStep[]
-        })) : await loadCustomization(token).then((form) => ({ form, steps: getCustomerCustomizationSteps(form.quotation) }));
+        })) : await loadCustomization(token).then((form) => ({ form, complete: false, steps: getCustomerCustomizationSteps(form.quotation) }));
         if (!active) return;
         setDesignSteps(loaded.steps);
         setInvoice(loaded.form);
+        setComplete(loaded.complete);
         setEventAddress(loaded.form.eventAddress || "");
         setActiveDate(loaded.form.quotation.serviceDates[0]?.serviceDate ?? "");
       } catch (reason) {

@@ -20,8 +20,9 @@ export function loadCustomization(token: string) {
 export type CustomizationFormData = { eventAddress: string; quotation: Pick<InvoiceDetails["quotation"], "serviceDates" | "customizationOptions"> };
 
 export function loadTemporaryCustomization(token: string) {
-  return response<CustomizationFormData & { options: CustomizationOption[] }>(
-    fetch(`${apiBaseUrl}/api/invoices/customization/temporary`, {
+  const path = token.startsWith("hc2_") ? "/api/event-customization" : "/api/invoices/customization/temporary";
+  return response<CustomizationFormData & { options: CustomizationOption[]; completed?: boolean }>(
+    fetch(`${apiBaseUrl}${path}`, {
       cache: "no-store", headers: { Authorization: `Bearer ${token}` }
     })
   );
@@ -109,7 +110,10 @@ export async function submitCustomization(token: string, data: CustomizationSubm
   }
   if (data.customMenu) physicalSizes.customMenu = customizationPhysicalSize("customMenu");
   form.append("payload", JSON.stringify({ ...data, cartDesigns: undefined, sleeveDesigns: undefined, stickerDesigns: undefined, foamBoardDesigns: undefined, customMenu: undefined, latteArt: undefined, physicalSizes, designMetadata }));
-  return response<{ ok: true; invoiceNo: string }>(fetch(`${apiBaseUrl}/api/invoices/customization/${temporary ? "temporary" : encodeURIComponent(token)}`, {
+  const path = temporary && token.startsWith("hc2_")
+    ? "/api/event-customization"
+    : `/api/invoices/customization/${temporary ? "temporary" : encodeURIComponent(token)}`;
+  return response<{ ok: true }>(fetch(`${apiBaseUrl}${path}`, {
     method: "POST", body: form, headers: temporary ? { Authorization: `Bearer ${token}` } : undefined
   }));
 }

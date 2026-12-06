@@ -9,8 +9,7 @@ import { formatDateLabel, formatMoney } from "../../lib/formatters";
 import { loadQuotationPackages } from "../../lib/packages";
 import { getQuotationBaristaPricing } from "../../lib/pricing";
 import { getQuotationTrackingSession, trackQuotationEvent } from "../../lib/quotation-tracking";
-import { getNextQuotationNo, previewQuotationPricing, submitQuotationWithPdf } from "../../lib/quotation-storage";
-import { generatePdfBlob } from "../../lib/pdf-document";
+import { previewQuotationPricing, submitQuotationInquiry } from "../../lib/quotation-storage";
 import { loadLockedDates } from "../../lib/locked-dates";
 import type { CartStyle, FixedPackageDisplay, PackageCode, PackageOptionCode, QuotationData, QuotationPricingPreview, ServiceDate, ServiceDurationMode } from "../../types/quotation";
 import { Button } from "../common/Button";
@@ -18,7 +17,6 @@ import { Card } from "../common/Card";
 import { TextArea, TextInput } from "../common/FormField";
 import { ProgressHeader } from "./ProgressHeader";
 import { QuotationDatePicker } from "./QuotationDatePicker";
-import { QuotationReviewStep } from "./QuotationReviewStep";
 import { trackGaEvent, trackGaEventWithCallback } from "../../lib/ga";
 
 const totalSteps = 2;
@@ -46,7 +44,8 @@ const CART_DESCRIPTIONS: Record<CartStyle, string> = {
 
 function initialQuotation(): QuotationData {
   return {
-    quotationNo: "Q00001",
+    quotationNo: "",
+    submissionToken: globalThis.crypto.randomUUID(),
     serviceDates: [],
     selectedDates: [],
     selectedPackageId: undefined,
@@ -195,7 +194,6 @@ export function QuotationShell() {
   const [lockedDates, setLockedDates] = useState<string[]>([]);
   const [locksLoading, setLocksLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [pdfData, setPdfData] = useState<QuotationData | null>(null);
   const engagedVisitDate = useRef("");
   const submitting = useRef(false);
   const minimumDate = useMemo(() => toLocalIsoDate(getMinimumSelectableDate()), []);
@@ -246,7 +244,7 @@ export function QuotationShell() {
             const savedDuration = parsed.data.serviceDuration === "FULL_DAY" || parsed.data.serviceDuration === "HALF_DAY"
               ? parsed.data.serviceDuration
               : parsed.data.serviceDates[0]?.durationMode === "FULL_DAY" ? "FULL_DAY" : "HALF_DAY";
-            setData({ ...parsed.data, serviceDuration: savedDuration });
+            setData({ ...parsed.data, quotationNo: "", submissionToken: parsed.data.submissionToken ?? globalThis.crypto.randomUUID(), serviceDuration: savedDuration });
             setStep(parsed.step === 1 ? 1 : 0);
             restoredStep = parsed.step === 1 ? 1 : 0;
           }
@@ -283,7 +281,6 @@ export function QuotationShell() {
       window.localStorage.removeItem(quotationDraftStorageKey);
       setReady(false);
       setData(initialQuotation());
-      setPdfData(null);
       router.replace(quotationSuccessPath);
     };
     const onStorage = (event: StorageEvent) => {
@@ -448,10 +445,6 @@ export function QuotationShell() {
     trackQuotationEvent("STEP1_ENGAGED");
   }
 
-  function afterPdfPaint(): Promise<void> {
-    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-  }
-
   async function continueToWhatsApp() {
     if (submitting.current) return;
 
@@ -475,11 +468,12 @@ export function QuotationShell() {
     const whatsappWindow = window.open("about:blank", "_blank");
     if (whatsappWindow) whatsappWindow.opener = null;
     try {
-      const [dates, validated, quotationNo] = await Promise.all([loadLockedDates(), previewQuotationPricing(data), getNextQuotationNo()]);
+      const [dates, validated] = await Promise.all([loadLockedDates(), previewQuotationPricing(data)]);
       setLockedDates(dates);
       if (data.serviceDates.some((date) => dates.includes(date.serviceDate))) throw new Error("One or more selected dates are no longer available. Please choose another date.");
       const quotationForSubmission: QuotationData = {
-        ...data, quotationNo, status: "PENDING_APPROVAL",
+        ...data, status: "PENDING_APPROVAL",
+        pricingSnapshot: { subtotal: validated.subtotal, discountAmount: validated.discountAmount, total: validated.finalTotal },
         discountPercent: discountApplied ? 5 : 0,
         packageSnapshot: {
           id: selectedPackage.id, name: selectedPackage.name,
@@ -489,30 +483,24 @@ export function QuotationShell() {
           perks: validated.selectedItems.map((name, displayOrder) => ({ id: `${selectedPackage.code}-${displayOrder}`, name, displayOrder }))
         }
       };
-      setPdfData(quotationForSubmission);
-      await afterPdfPaint();
-      const saved = await submitQuotationWithPdf(quotationForSubmission, async (nextQuotationNo) => {
-        setPdfData((current) => current ? { ...current, quotationNo: nextQuotationNo } : current);
-        await afterPdfPaint();
-      });
+      const saved = await submitQuotationInquiry(quotationForSubmission);
       completed.current = true;
       try {
         await Promise.all([
-          trackQuotationConversionOnce("request_quote", saved.quotationNo),
-          trackQuotationConversionOnce("generate_lead", saved.quotationNo)
+          trackQuotationConversionOnce("request_quote", saved.requestId),
+          trackQuotationConversionOnce("generate_lead", saved.requestId)
         ]);
       } catch {
         // Tracking must not interrupt a successfully saved quotation.
       }
-      completeQuotationForm(saved.quotationNo);
+      completeQuotationForm(saved.requestId);
       setData(initialQuotation());
       setStep(0);
       setPreview(null);
       setPackageTotals({});
-      setPdfData(null);
       setReady(false);
       try {
-        openCustomerQuotationWhatsApp({ quotation: saved, packageName: selectedPackage.name, estimatedTotal: validated.finalTotal }, whatsappWindow);
+        openCustomerQuotationWhatsApp({ quotation: quotationForSubmission, packageName: selectedPackage.name, estimatedTotal: validated.finalTotal }, whatsappWindow);
       } finally {
         router.replace(quotationSuccessPath);
       }
@@ -523,7 +511,6 @@ export function QuotationShell() {
     } finally {
       submitting.current = false;
       setIsSubmitting(false);
-      setPdfData(null);
     }
   }
 
@@ -686,6 +673,5 @@ export function QuotationShell() {
         {error ? <p className="error">{error}</p> : null}
       </div>}
     </Card>
-    {pdfData ? <div hidden aria-hidden="true"><QuotationReviewStep data={pdfData} readOnly /></div> : null}
   </main>;
 }

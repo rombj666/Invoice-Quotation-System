@@ -9,7 +9,7 @@ import { useRouter } from "next/navigation";
 import type { QuotationData, ServiceDate } from "../../types/quotation";
 import { CART_SELECTION_ERROR, hasCartAddonConflict } from "../../lib/addons";
 import { calculateQuotationPricing, getDurationLabel } from "../../lib/pricing";
-import { submitQuotationWithPdf } from "../../lib/quotation-storage";
+import { submitQuotationInquiry } from "../../lib/quotation-storage";
 import { formatCompactDate, formatMoney, formatTime } from "../../lib/formatters";
 import { downloadPdfBlob, generatePdfBlob } from "../../lib/pdf-document";
 import { getAllProvidedBeverageNames } from "../../lib/beverages";
@@ -66,10 +66,6 @@ export function QuotationReviewStep({ data, onBack, readOnly = false, onCreateAn
 
   useEffect(() => setActiveQuotationNo(data.quotationNo), [data.quotationNo]);
 
-  function afterQuotationNumberPaint(): Promise<void> {
-    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-  }
-
   async function downloadQuotation() {
     setSubmitError("");
     try {
@@ -85,11 +81,8 @@ export function QuotationReviewStep({ data, onBack, readOnly = false, onCreateAn
     if (cartSelectionConflict) return setSubmitError(CART_SELECTION_ERROR);
     setIsSubmitting(true);
     try {
-      const saved = await submitQuotationWithPdf(quotationForSubmission, async (quotationNo) => {
-        setActiveQuotationNo(quotationNo);
-        await afterQuotationNumberPaint();
-      });
-      completeQuotationForm(saved.quotationNo);
+      const saved = await submitQuotationInquiry(quotationForSubmission);
+      completeQuotationForm(saved.requestId);
       router.replace(quotationSuccessPath);
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : "Unable to submit quotation. Please try again.");

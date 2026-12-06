@@ -19,16 +19,6 @@ function toJsonValue(value: unknown): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 }
 
-async function getNextAvailableInvoiceNo(used: Set<string>, fromNo?: string): Promise<string> {
-  let index = fromNo ? (Number(fromNo.replace(/^A/i, "").replace(/^0+/, "")) || 1) : used.size + 1;
-  let candidate = `A${String(index).padStart(5, "0")}`;
-  while (used.has(candidate)) {
-    index += 1;
-    candidate = `A${String(index).padStart(5, "0")}`;
-  }
-  return candidate;
-}
-
 async function invoiceForCustomizationToken(token: string) {
   const tokenHash = createHash("sha256").update(token).digest("hex");
   const paid = await prisma.invoice.findMany({
@@ -179,14 +169,7 @@ invoiceRoutes.post("/customization/:token", async (req, res, next) => {
   }
 });
 
-invoiceRoutes.get("/next-number", async (_req, res, next) => {
-  try {
-    const used = new Set((await prisma.invoice.findMany({ select: { invoiceNo: true } })).map((invoice) => invoice.invoiceNo));
-    res.json({ invoiceNo: await getNextAvailableInvoiceNo(used) });
-  } catch (error) {
-    next(error);
-  }
-});
+invoiceRoutes.get("/next-number", (_req, res) => res.status(410).json({ error: "Invoice numbers are managed outside the website." }));
 
 invoiceRoutes.post("/", (_req, res) => {
   res.status(410).json({ error: "Invoice generation is handled by Hour Coffee after quotation review." });

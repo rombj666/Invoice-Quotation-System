@@ -48,7 +48,7 @@ function statusLabel(status: string): string {
 }
 
 export function dashboardQuotationAnalytics(quotations: DashboardQuotation[], period: Period) {
-  const converted = quotations.filter((quotation) => quotation.invoices.length > 0);
+  const converted = quotations.filter((quotation) => quotation.invoices.length > 0 || ["GENERATED_INVOICE", "COMPLETED"].includes(quotation.status));
   const trend = new Map<string, number>();
   const statuses = new Map<string, number>();
   for (const quotation of quotations) {
