@@ -9,7 +9,6 @@ test("website inquiry and Drive booking reach customer submission without issuin
   for (const [name, value] of Object.entries({
     CUSTOMIZATION_BOT_KEY: "bot-test-only",
     CUSTOMIZATION_LINK_BASE_URL: "https://frontend.example",
-    ADMIN_INVOICE_VIEW_KEY: "read-test-only",
     GOOGLE_DRIVE_FOLDER_ID: "folder-id",
     GOOGLE_SHEETS_SPREADSHEET_ID: "sheet-id",
     GOOGLE_SHEETS_TAB: "Events",
@@ -135,8 +134,13 @@ test("website inquiry and Drive booking reach customer submission without issuin
   assert.equal((await request(bot + "/event-links", "bot-test-only", booking)).status, 400);
   assert.equal((await request(bot + "/events", "bot-test-only", booking)).status, 201);
   assert.equal(rows[1][11], "INVOICED");
-  assert.equal((await request("/api/admin/archived-invoices", "bot-test-only")).status, 401);
-  assert.equal((await request("/api/admin/archived-invoices", "read-test-only")).status, 200);
+  const invoiceList = await request("/api/admin/archived-invoices");
+  assert.equal(invoiceList.status, 200);
+  assert.deepEqual(await invoiceList.json(), { invoices: [{
+    id: requestId, customerName: "Example Customer", eventDates: `${date} 09:00–13:00`,
+    eventAddress: "Example Venue", status: "INVOICED", invoiceUrl: "https://drive.google.com/open?id=confirmed-pdf"
+  }] });
+  assert.equal((await request("/api/admin/archived-invoices", undefined, {})).status, 410);
 
   const issue = () => request(bot + "/event-links", "bot-test-only", { ...booking, bookingConfirmed: true });
   const first = await issue();

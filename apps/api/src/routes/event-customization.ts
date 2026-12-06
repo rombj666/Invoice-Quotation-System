@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { archiveNumberlessEvent, listArchivedEvents } from "../services/google-event-archive";
 import { checkEventArtwork, eventRecordId, lockEvent, readEventForm, type EventForm } from "../services/event-customization";
@@ -164,17 +164,15 @@ eventCustomerRoutes.post("/", async (req, res, next) => {
   }
 });
 
-archivedInvoiceRoutes.get("/", async (req, res, next) => {
+archivedInvoiceRoutes.get("/", async (_req, res, next) => {
   res.set("Cache-Control", "no-store");
-  const expected = process.env.ADMIN_INVOICE_VIEW_KEY;
-  const supplied = req.get("Authorization")?.match(/^Bearer (\S+)$/i)?.[1];
-  if (!expected) return res.status(503).json({ error: "The invoice viewer access key has not been configured." });
-  if (!supplied || !timingSafeEqual(Buffer.from(temporaryCustomizationHash(supplied), "hex"), Buffer.from(temporaryCustomizationHash(expected), "hex"))) {
-    return res.status(401).json({ error: "Invalid invoice viewer access key." });
-  }
   try {
     const records = await listArchivedEvents("", true);
     if (!records) return res.status(503).json({ error: "Google archive is not configured." });
-    res.json({ invoices: records });
+    res.json({
+      invoices: records.map(({ id, customerName, eventDates, eventAddress, status, invoiceUrl }) => ({
+        id, customerName, eventDates, eventAddress, status, invoiceUrl
+      }))
+    });
   } catch (error) { next(error); }
 });

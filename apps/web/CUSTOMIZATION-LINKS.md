@@ -6,7 +6,7 @@ The website collects quotation inquiries. It keeps pricing validation and traffi
 
 Use the existing `CUSTOMIZATION_BOT_KEY`, `CUSTOMIZATION_LINK_BASE_URL`, `GOOGLE_DRIVE_FOLDER_ID`, `GOOGLE_SHEETS_SPREADSHEET_ID` and optional `GOOGLE_SHEETS_TAB` (defaults to `Events`). The Google identity needs write access to the archive folder and spreadsheet and read access to the source invoice PDFs. Use `GOOGLE_SERVICE_ACCOUNT_JSON` for a Shared Drive, or `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` and `GOOGLE_OAUTH_REFRESH_TOKEN` for user OAuth. Enable the Drive and Sheets APIs. Configure Google before accepting website inquiries.
 
-Add a separate `ADMIN_INVOICE_VIEW_KEY` for the website's **Invoice List**. The viewer fetches archived rows and opens invoice PDFs using each admin's Google Drive permissions. The viewer key cannot issue customer links.
+The website's **Invoice List** loads archived rows when opened. Opening an invoice PDF still uses the viewer's Google Drive permissions.
 
 Generate the Prisma client and apply the pending migrations with `npm exec -- prisma migrate deploy` from the repository root in the API deployment environment. Deploy both the API and frontend. Existing Sheets headers and legacy rows are preserved. New rows leave the historical quotation and invoice number columns blank.
 
@@ -39,4 +39,4 @@ The customer form writes artwork to the event's Drive folder and details to its 
 
 ## Deployment smoke test
 
-Use a dedicated sample invoice PDF and a test date. Submit a website inquiry, verify its Google row has no business numbers, then find the inquiry through the Grok API. Register the Drive PDF and check Invoice List using the viewer key. Issue a link, upload sample artwork, and check that the same row becomes `COMPLETED` and that Lock Dates shows the date. Use a staging Google folder and spreadsheet for tests that must leave production records alone.
+Use a dedicated sample invoice PDF and a test date. Submit a website inquiry, verify its Google row has no business numbers, then find the inquiry through the Grok API. Register the Drive PDF and open Invoice List to verify it loads automatically. Issue a link, upload sample artwork, and check that the same row becomes `COMPLETED` and that Lock Dates shows the date. Use a staging Google folder and spreadsheet for tests that must leave production records alone.
